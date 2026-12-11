@@ -1,0 +1,8 @@
+# macOS
+.DS_Store
+
+# Julia
+Manifest.toml
+
+# Jupyter
+.ipynb_checkpoints/
