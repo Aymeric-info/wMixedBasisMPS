@@ -21,7 +21,7 @@ struct Cylinder
     function Cylinder(Ly, M, r, d0, dk)
         Ly > 0 || throw(ArgumentError("Ly must be positive, got $Ly"))
         M >= 0 || throw(ArgumentError("M must be non-negative, got $M"))
-        min(d0, dk) >= 2 || throw(ArgumentError("local dimensions must be at least 2"))
+        min(d0, dk) >= 1 || throw(ArgumentError("local dimensions must be at least 1"))
         return new(Ly, M, r, d0, dk)
     end
 end

@@ -109,16 +109,6 @@ quad_cylinder(cyl::Cylinder; kwargs...) = quad_cylinder(U1Irrep, cyl; kwargs...)
 #Exact solution (Bogoliubov), without Fock truncation
 ################################################################################################
 
-"""
-    dispersion(θ; K=wMPS.K6)
-
-Symbol ε(θ) = K₀ + 2 Σₛ Kₛ cos(sθ) of the kinetic matrix, in units Δx = 1: ε(θ) = θ² + O(θ⁶) for D6.
-It is evaluated as -4 Σₛ Kₛ sin²(sθ/2), the same thing since Σ K = 0, which does not cancel at
-small θ (the cancellation would be amplified by 4ʳ).
-"""
-dispersion(θ::Real; K::AbstractVector = wMPS.K6) =
-    -4 * sum(K[1 + s] * sin(s * θ / 2)^2 for s in 1:(length(K) - 1))
-
 #mean over the Brillouin zone and sum over k of f(A, E), where a mode (θ, k) of the model has
 #the Hamiltonian A a⁺a + λ(aa + a⁺a⁺) summed over ±(θ, k), hence the energy E = √(A² - 4λ²).
 #The integrand is periodic and analytic, so the trapezoidal rule with N points converges as

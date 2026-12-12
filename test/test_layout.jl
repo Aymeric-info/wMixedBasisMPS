@@ -9,7 +9,9 @@
     @test modes(Cylinder(; Ly = 1.0, M = 0, r = 0, d0 = 2)) == [0]
     @test_throws ArgumentError Cylinder(; Ly = 0.0, M = 1, r = 0, d0 = 2)
     @test_throws ArgumentError Cylinder(; Ly = 1.0, M = -1, r = 0, d0 = 2)
-    @test_throws ArgumentError Cylinder(; Ly = 1.0, M = 1, r = 0, d0 = 1)
+    #one Fock state per site is allowed: the product state of the shifted basis (docs/04)
+    @test Cylinder(; Ly = 1.0, M = 1, r = 0, d0 = 1).dk == 1
+    @test_throws ArgumentError Cylinder(; Ly = 1.0, M = 1, r = 0, d0 = 0)
 end
 
 @testset "physical spaces" begin

@@ -65,10 +65,49 @@ function quad_local(symmetry, cyl; μ, λ)
     return InfiniteMPOHamiltonian(Ps, terms...)
 end
 
+#energy of one cell from a term list alone, without any MPO: every monomial is contracted through
+#the dense tensors of the state (left-canonical, so the left environment starts as the identity)
+function term_energy(ψ::InfiniteMPS, terms)
+    W = length(ψ)
+    A = [convert(Array, ψ.AL[j]) for j in 1:W]
+    ρ = [(c = convert(Array, ψ.C[j]); c * c') for j in 1:W]
+    lower(d) = diagm(1 => sqrt.(1:(d - 1)))
+    total = 0.0
+    for (s, γ) in terms.coeffs
+        last = findlast(!=(1), s)
+        L = Matrix{Float64}(I, size(A[1], 1), size(A[1], 1))
+        for i in 1:last
+            Aj = A[mod1(i, W)]
+            p, q = terms.labels[s[i]]
+            a = lower(size(Aj, 2))
+            O = a'^p * a^q
+            Lnew = zeros(size(Aj, 3), size(Aj, 3))
+            for m′ in axes(O, 1), m in axes(O, 2)
+                iszero(O[m′, m]) || (Lnew .+= O[m′, m] .* (Aj[:, m′, :]' * L * Aj[:, m, :]))
+            end
+            L = Lnew
+        end
+        total += γ * tr(L * ρ[mod1(last, W)])
+    end
+    return total
+end
+
+const MB = wMixedBasisMPS
+
 Random.seed!(1234)
 
 @testset "wMixedBasisMPS" begin
     @testset "layout" begin include("test_layout.jl") end
+    @testset "parameters" begin include("test_params.jl") end
+    @testset "two-body calculator" begin include("test_twobody.jl") end
+    @testset "references" begin include("test_reference.jl") end
     @testset "MPO" begin include("test_mpo.jl") end
+    @testset "term list" begin include("test_terms.jl") end
+    @testset "automaton" begin include("test_automaton.jl") end
+    @testset "interacting MPO" begin include("test_hamiltonian.jl") end
+    @testset "two particles" begin include("test_twoparticles.jl") end
+    @testset "shifted basis" begin include("test_shifted.jl") end
+    @testset "transitions" begin include("test_transitions.jl") end
+    @testset "observables" begin include("test_observables.jl") end
     @testset "quadratic toy model" begin include("test_toy.jl") end
 end

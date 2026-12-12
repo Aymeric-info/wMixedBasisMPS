@@ -6,12 +6,15 @@ Part of the [BoseGas2D](https://github.com/Aymeric-info/BoseGas2D) workspace, wh
 
 ## Status
 
-First version: the machinery is in place and is checked on a quadratic toy model that is exactly solvable at every truncation. The interacting gas (quartic terms, calibration of the coupling from the scattering length) is not implemented yet.
+The pipeline of the workspace's roadmap (`docs/06`, steps E0 to E9) is in place, each brick checked against an exact reference. The physics model is defined by the 2D scattering length `a`; the bare coupling is computed for each truncation.
 
 - `Cylinder` and the chain layout: one site per mode (n, k), one slice of W = 2M+1 sites per unit cell in the order (0, +1, -1, +2, -2, …), physical spaces graded by the transverse momentum K_y (`src/layout.jl`)
-- `jordan_mpo`: an `InfiniteMPOHamiltonian` with a cell of several sites, heterogeneous physical spaces and K_y charges on the virtual levels, from one Jordan form matrix per site (`src/mpo.jl`)
-- `quad_cylinder`, `quad_energy`, `quad_occupation`: the quadratic model H = ∫d²x [∇ψ⁺·∇ψ + μψ⁺ψ + λ(ψψ + ψ⁺ψ⁺)] in the mixed basis, and its exact Bogoliubov solution (`src/toy.jl`)
-- `ky_space`, `random_mps`, `groundstate`, `occupations`: initial states and ground state search (`src/groundstate.jl`)
+- `BoseGas`, `calibrate`, `coupling_1d`: the gas of scattering length `a` on a cylinder and its bare coupling from the exact two-body T-matrix of the projected contact, with the recipes R1, first order and R1′ of `docs/02` (`src/params.jl`, `src/twobody.jl`)
+- `cylinder_terms`, `slice_automaton`, `bose_cylinder`: the term list of the projected Hamiltonian, its exact slice-graded automaton (bond dimension 45 + 128M for D6) and the certified MPO, infinite or on a finite cylinder, with the symmetries K_y, (N, K_y) or none, and an optional shifted Fock basis for the k = 0 mode (`src/terms.jl`, `src/automaton.jl`, `src/hamiltonian.jl`)
+- `groundstate`, `finite_groundstate`, `measure`: VUMPS → bond expansions → L-BFGS for infinite cylinders, DMRG in a sector (N, K_y) for finite ones, and the observables (grand potential, density, occupations per mode, condensate, entropies, K_y-resolved Schmidt weights, g1) (`src/groundstate.jl`, `src/observables.jl`)
+- `grow_modes`, `refine_x`: exact embeddings into a larger M and, at M = 0, a finer resolution (`src/transitions.jl`)
+- references that use no MPS: `lieb_liniger` (Yang-Yang), `lieb_liniger_box`, `mora_castin`, `bogoliubov`, `ed_groundstate` (exact diagonalisation of the term list at fixed N) (`src/reference.jl`, `src/ed.jl`)
+- `jordan_mpo`, `quad_cylinder`, `quad_energy`: the quadratic toy model H = ∫d²x [∇ψ⁺·∇ψ + μψ⁺ψ + λ(ψψ + ψ⁺ψ⁺)] and its exact Bogoliubov solution (`src/mpo.jl`, `src/toy.jl`)
 
 ## Installation
 
@@ -26,15 +29,18 @@ julia --project=wMixedBasisMPS -e 'using Pkg; Pkg.instantiate()'
 ```julia
 using wMixedBasisMPS, MPSKit, TensorKit
 
-cyl = Cylinder(; Ly=4.0, M=1, r=1, d0=7, dk=4)  #cylinder of circumference 4, modes k = 0, ±1, Δx = 1/2
-H = quad_cylinder(cyl; μ=2.0, λ=0.5)             #MPO with the K_y symmetry, cell of 3 sites
+cyl = Cylinder(; Ly=2.0, M=1, r=2, d0=6, dk=3)   #circumference 2ξ, modes k = 0, ±1, Δx = ξ/4
+gas = BoseGas(cyl; μ=1.0, a=0.0173)              #scattering length in, bare coupling out (recipe R1′)
+gas.c                                            #2.75
+H = bose_cylinder(gas)                           #certified MPO with the K_y symmetry, cell of 3 sites
 ψ0 = random_mps(cyl, U1Irrep, ky_space(4, 2, 1)) #4 states of charge 0, 2 of each ±1, 1 of each ±2
-ψ, envs = groundstate(ψ0, H)
-expectation_value(ψ, H, envs)                    #energy per slice (the sum over the cell)
-quad_energy(cyl; μ=2.0, λ=0.5)                   #exact value, without Fock truncation
+ψ, envs = groundstate(ψ0, H; expansions=3)
+obs = measure(ψ, H, envs, gas)
+obs.Ω, obs.n                                     #grand potential per unit area and density
+mora_castin(gas.μ, gas.a)                        #the 2D equation of state, for the infinite plane
 ```
 
-See `examples/toy_groundstate.jl` for the full run, with the growth of the K_y sectors.
+The coupling belongs to the truncation: after `grow_modes` or `refine_x`, or for any other (r, M, Ly), call `recalibrate(gas, cyl′)`. See `examples/toy_groundstate.jl` for a full run of the toy model, with the growth of the K_y sectors, and the workspace's `notebooks/` for the studies.
 
 ## Conventions
 
@@ -46,4 +52,4 @@ As in wMPS: ħ = 2m = 1, Δx = 2⁻ʳ, and every Hamiltonian is multiplied by 2�
 julia --project=wMixedBasisMPS -e 'using Pkg; Pkg.test()'
 ```
 
-The MPO of the toy model is checked against three independent constructions (`wMPS.quad_model` at M = 0, MPSKit's local-operator constructor, and a product-state formula written from the Hamiltonian), and its ground state against the exact energy, occupations and entanglement entropies.
+About 15 minutes, almost all of it compilation. Every brick has its exact reference: the two-body calculator against the constants of the design notes (Mora-Castin lattice constant, β, the plane table), the term list against `wMPS.LL_terms` and a continuum quadrature, the automaton against its residual and the structural ranks, the MPO against a term-by-term evaluation and exact diagonalisation of finite cylinders, two-particle energies against the Bethe ansatz, the toy model against its Bogoliubov solution.
