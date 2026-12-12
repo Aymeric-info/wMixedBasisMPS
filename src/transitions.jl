@@ -13,100 +13,160 @@ coupling. The coupling of a gas of given scattering length changes with M, so re
 modes with [`seed_sectors`](@ref): the new sites start with the virtual space of the cut between
 slices, and the optimisation alone cannot open them.
 """
+#site of mode k in the vacuum, transparent for the bond V
+function vacuum_site(symmetry::Type{<:Sector}, V::ElementarySpace, k::Integer, d::Integer)
+    arr = zeros(dim(V), d, dim(V))
+    arr[:, fock_positions(symmetry, k, d)[1], :] = Matrix{Float64}(I, dim(V), dim(V))
+    return TensorMap(arr, V ⊗ mode_space(symmetry, k, d) ← V)
+end
+
 function grow_modes(ψ::InfiniteMPS, cyl::Cylinder)
     W = cellsize(cyl)
     length(ψ) == W || throw(ArgumentError("the unit cell of the state must be one slice"))
     symmetry = sectortype(ψ)
     bigger = Cylinder(; cyl.Ly, M = cyl.M + 1, cyl.r, cyl.d0, cyl.dk)
     V = right_virtualspace(ψ, W)
-    vacuum = map((cyl.M + 1, -(cyl.M + 1))) do k
-        P = mode_space(symmetry, k, cyl.dk)
-        arr = zeros(dim(V), cyl.dk, dim(V))
-        arr[:, fock_positions(symmetry, k, cyl.dk)[1], :] = Matrix{Float64}(I, dim(V), dim(V))
-        TensorMap(arr, V ⊗ P ← V)
-    end
+    vacuum = [vacuum_site(symmetry, V, k, cyl.dk) for k in (cyl.M + 1, -(cyl.M + 1))]
     return InfiniteMPS([ψ.AL[1:W]..., vacuum...]), bigger
 end
 
-#the same tensor with real entries; the gates of the refinement circuit are real matrices stored
-#as ComplexF64 in wMPS
-real_tensor(t::AbstractTensorMap) = TensorMap(real(convert(Array, t)), space(t))
+################################################################################################
+#Refinement in x
+################################################################################################
+
+#two-mode rotation `g` of the wavelet circuit (wMPS.A1, A2, A3) on the Fock states of two sites of
+#mode k; it conserves the number of bosons of the pair, hence K_y
+function rotation_gate(symmetry::Type{<:Sector}, k::Integer, d::Integer, g::AbstractMatrix)
+    P = mode_space(symmetry, k, d)
+    pos = fock_positions(symmetry, k, d)
+    arr = zeros(d, d, d, d)
+    arr[pos, pos, pos, pos] = real(convert(Array, wMPS.Afock(g, d)))
+    return TensorMap(arr, P ⊗ P ← P ⊗ P)
+end
+
+#Apply `gate` to the sites j and j+1 of a state given by left-isometric tensors `AL` and by the
+#matrix `C[i]` of the bond to the right of each site i; without gate, exchange the two sites.
+#The split is truncated on the Schmidt values, and the second tensor is U†θ, which needs no
+#inverse of a bond matrix (Hastings 2009)
+function apply_pair!(AL::Vector, C::Vector, j::Integer, gate; trunc)
+    @tensor θ[-1 -2 -3; -4] := AL[j][-1 -2; 1] * AL[j + 1][1 -3; -4]
+    if isnothing(gate)
+        θ = permute(θ, ((1, 3, 2), (4,)))
+    else
+        @tensor rotated[-1 -2 -3; -4] := gate[-2 -3; 1 2] * θ[-1 1 2; -4]
+        θ = rotated
+    end
+    @tensor centred[-1 -2; -3 -4] := θ[-1 -2 -3; 1] * C[j + 1][1; -4]
+    U, S, = svd_trunc!(centred; trunc)
+    @tensor second[-1 -2; -3] := conj(U[1 2; -1]) * θ[1 2 -2; -3]
+    AL[j], AL[j + 1], C[j] = U, second, S / norm(S)
+    return nothing
+end
+
+#adjacent transpositions (a bubble sort: as many as there are inversions) that bring the sites,
+#named by `labels`, to the order `target`
+function reorder!(AL::Vector, C::Vector, labels::Vector, target::Vector; trunc)
+    rank = Dict(label => i for (i, label) in enumerate(target))
+    for _ in eachindex(labels), j in 1:(length(labels) - 1)
+        rank[labels[j]] > rank[labels[j + 1]] || continue
+        apply_pair!(AL, C, j, nothing; trunc)
+        labels[j], labels[j + 1] = labels[j + 1], labels[j]
+    end
+    return nothing
+end
+
+#One slice per cell from a state with two: the gauge transformation X that best relates the two
+#slices is the leading eigenvector of the mixed transfer matrix (eigenvalue 1 for a state
+#invariant under translations by one slice). Returns the two candidates, X·(first slice) and
+#(second slice)·X†
+function one_slice_candidates(ψ::InfiniteMPS)
+    W = length(ψ) ÷ 2
+    A, B = ψ.AR[1:W], ψ.AR[(W + 1):(2W)]
+    function transfer(X, top, bottom)
+        for (t, b) in Iterators.reverse(zip(top, bottom))
+            @tensor Y[-1; -2] := t[-1 1; 2] * X[2; 3] * conj(b[-2 1; 3])
+            X = Y
+        end
+        return X
+    end
+    mixed(X) = transfer(transfer(X, A, B), B, A)
+    x0 = randn(Float64, left_virtualspace(ψ, W + 1) ← left_virtualspace(ψ, 1))
+    _, vecs, = eigsolve(mixed, x0, 1, :LM; tol = 1.0e-12)
+    #the map is real: the real and imaginary parts of the eigenvector are eigenvectors
+    X = norm(real(vecs[1])) >= norm(imag(vecs[1])) ? real(vecs[1]) : imag(vecs[1])
+    @tensor head[-1 -2; -3] := X[-1; 1] * A[1][1 -2; -3]
+    @tensor tail[-1 -2; -3] := B[W][-1 -2; 1] * X'[1; -3]
+    fromfirst = W == 1 ? [head] : [head, A[2:W]...]
+    fromsecond = W == 1 ? [tail] : [B[1:(W - 1)]..., tail]
+    return InfiniteMPS(fromfirst), InfiniteMPS(fromsecond)
+end
 
 """
-    refine_x(ψ, gas; χ, trunc_err=1e-10, single_site=true)
+    refine_x(ψ, gas; χ, trunc_err=1e-10, single_site=true, work=4χ)
 
-Refine in x a state of the gas at M = 0: `ψ`, an infinite MPS at resolution r with one site per
-cell, is mapped by the wavelet circuit of `wMPS.MPSrefine` (D6: a wavelet mode in the vacuum next
-to every site, then three layers of two-mode rotations) onto the scaling functions at r+1 and
-truncated to the bond dimension `χ`. Returns `(ψ′, cyl′)` with `cyl′` the cylinder at r+1.
+Refine in x a state of the gas: `ψ`, an infinite MPS at resolution r with one slice per cell, is
+mapped by the wavelet circuit of `wMPS.MPSrefine` onto the scaling functions at r+1 and truncated
+to the bond dimension `χ`. Returns `(ψ′, cyl′)` with `cyl′` the cylinder at r+1.
+
+The circuit (D6) acts on every transverse mode k separately: a wavelet mode in the vacuum next to
+every site, then three layers of two-mode rotations, between the scaling and the wavelet mode of
+a slice (layers 1 and 3) or between the wavelet mode of a slice and the scaling mode of the next
+one (layer 2). At M ≥ 1 two sites of the same k are not neighbours in the chain: between the
+layers the sites of the W = 2M+1 modes are sorted by transpositions of neighbours, 5W(W-1)/2 per
+slice in total (docs/04). Rotations and transpositions conserve K_y, the tensors keep the
+symmetry and the scalar type of `ψ`, and the bonds are truncated on their Schmidt values, to
+`trunc_err` and to at most `work` states inside the circuit.
 
 The circuit is an exact embedding: up to the truncations (`χ`, `trunc_err`, and the Fock space:
-the second layer can put up to 4 bosons in a mode, docs/04), the state with two sites per cell
+the last layer can put up to 4 bosons in a mode, docs/04), the state with two slices per cell
 that it produces has the energy of `ψ` at the same bare coupling. That state is what
 `single_site = false` returns. A state invariant under translations by Δx is however not
-invariant by Δx/2: by default it is then projected on one site per cell with the gauge
-transformation that best relates its two sites (`wMPS.single_site`), which changes it and its
-energy, by a few per cent at coarse r. Recalibrate before optimising again.
-
-All tensors stay real; the K_y symmetry is kept (at M = 0 every state is neutral). At M ≥ 1 the
-gates would link sites 2M+1 apart: refine at M = 0, then [`grow_modes`](@ref).
+invariant by Δx/2: by default it is then projected on one slice per cell with the gauge
+transformation that best relates its two slices (as `wMPS.single_site`), which changes it and
+its energy, by a few per cent at coarse r. Recalibrate before optimising again.
 """
-function refine_x(ψ::InfiniteMPS, gas::BoseGas; χ::Integer, trunc_err::Real = 1.0e-10, single_site::Bool = true)
+function refine_x(
+        ψ::InfiniteMPS, gas::BoseGas;
+        χ::Integer, trunc_err::Real = 1.0e-10, single_site::Bool = true, work::Integer = 4χ
+    )
     cyl = gas.cyl
-    cyl.M == 0 && length(ψ) == 1 || throw(ArgumentError("refine_x needs M = 0 and one site per cell"))
+    W = cellsize(cyl)
+    length(ψ) == W || throw(ArgumentError("the unit cell of the state must be one slice"))
     gas.wavelet === :D6 || throw(ArgumentError("the refinement circuit is that of D6"))
-    d = cyl.d0
-    finer = Cylinder(; cyl.Ly, M = 0, r = cyl.r + 1, cyl.d0, cyl.dk)
-    H = bose_cylinder(Trivial, BoseGas(finer; gas.μ, gas.c, gas.wavelet))
-
-    arr = convert(Array, ψ.AL[1])
-    A = TensorMap(arr, ℂ^size(arr, 1) ⊗ ℂ^d ← ℂ^size(arr, 3))
-    G1, G2, G3 = (real_tensor(wMPS.Afock(g, d)) for g in (wMPS.A1, wMPS.A2, wMPS.A3))
-    V = real_tensor(wMPS.Vfock(d, d - 1))
-    split(t) = svd_trunc!(permute(t, ((1, 2), (3, 4))); trunc = truncerror(; atol = trunc_err))
-    back(t) = permute(t, ((1, 2), (3,)))
-
-    @tensor step1[-1 -2 -3; -4] := A[-1 1; -4] * V[2 3; 1] * G1[-2 -3; 2 3]
-    U1, s1, V1 = split(step1)
-    s1 /= norm(s1)
-    @tensor step2[-1 -2 -3; -4] := s1[-1; 1] * back(V1)[1 2; 3] * U1[3 4; 5] * s1[5; -4] * G2[-2 -3; 2 4]
-    U2, s2, V2 = split(step2)
-    s2 /= norm(s2)
-    @tensor step3[-1 -2 -3; -4] := s2[-1; 1] * back(V2)[1 2; 3] * inv(s1)[3; 4] * U2[4 5; 6] * s2[6; -4] * G3[-2 -3; 2 5]
-    U3, s3, V3 = split(step3)
-    s3 /= norm(s3)
-    @tensor last[-1 -2; -3] := s3[-1; 1] * back(V3)[1 -2; 2] * inv(s2)[2; -3]
-    ψ2 = wMPS.trunc_bonds(InfiniteMPS([U3, last]), χ)
-
-    #back to the symmetry of ψ: every state is neutral at M = 0
     symmetry = sectortype(ψ)
-    function graded(φ::InfiniteMPS)
-        symmetry === Trivial && return φ
-        tensors = map(1:length(φ)) do i
-            arr = convert(Array, φ.AL[i])
-            Vl = charged_space(symmetry, fill((0, 0), size(arr, 1)))[1]
-            Vr = charged_space(symmetry, fill((0, 0), size(arr, 3)))[1]
-            TensorMap(arr, Vl ⊗ mode_space(symmetry, 0, d) ← Vr)
-        end
-        return InfiniteMPS(tensors)
-    end
-    single_site || return graded(ψ2), finer
+    finer = Cylinder(; cyl.Ly, cyl.M, r = cyl.r + 1, cyl.d0, cyl.dk)
+    ks = modes(cyl)
+    trunc = truncrank(work) & truncerror(; atol = trunc_err)
 
-    #one site per cell: the gauge transformation between the two sites is the leading eigenvector
-    #of the mixed transfer matrix (eigenvalue 1 for a state invariant under one-site translations)
-    B1, B2 = ψ2.AR[1], ψ2.AR[2]
-    dim(left_virtualspace(ψ2, 1)) == dim(left_virtualspace(ψ2, 2)) ||
-        throw(ArgumentError("the two bonds of the refined state have different dimensions: lower χ"))
-    mixed(X) = @tensor Y[-1; -2] := B2[-1 1; 2] * B1[2 3; 5] * conj(B1[-2 1; 4]) * conj(B2[4 3; 6]) * X[5; 6]
-    x0 = TensorMap(Matrix{Float64}(I, dim(space(B1, 3)), dim(space(B2, 3))), space(B1, 3)' ← space(B2, 3)')
-    _, vecs, = eigsolve(mixed, x0, 1, :LM; tol = 1.0e-12)
-    X = vecs[1]
-    X = real(X / (X[argmax(abs.(X.data))] / abs(X[argmax(abs.(X.data))])))
-    @tensor fromB[-1 -2; -3] := B2[-1 -2; 1] * X'[1; -3]
-    @tensor fromA[-1 -2; -3] := X[-1; 1] * B1[1 -2; -3]
-    candidates = [InfiniteMPS([t]) for t in (fromA, fromB)]
-    best = candidates[argmin([real(expectation_value(φ, H)) for φ in candidates])]
-    return graded(best), finer
+    AL, C = AbstractTensorMap[], AbstractTensorMap[]
+    for (i, k) in enumerate(ks)
+        push!(AL, ψ.AL[i], vacuum_site(symmetry, right_virtualspace(ψ, i), k, localdim(cyl, k)))
+        push!(C, ψ.C[i], ψ.C[i])
+    end
+    scaling, wavelet = [(k, :scaling) for k in ks], [(k, :wavelet) for k in ks]
+    paired(x, y) = collect(Iterators.flatten(zip(x, y)))
+    labels = paired(scaling, wavelet)
+    for (layer, g) in enumerate((wMPS.A1, wMPS.A2, wMPS.A3))
+        left, right = isodd(layer) ? (scaling, wavelet) : (wavelet, scaling)
+        if layer > 1
+            #the pairs of this layer straddle the cells of the previous one: separate the two
+            #kinds of modes, move the window by half a cell, pair them again
+            reorder!(AL, C, labels, vcat(right, left); trunc)
+            AL, C, labels = circshift(AL, W), circshift(C, W), circshift(labels, W)
+            reorder!(AL, C, labels, paired(left, right); trunc)
+        end
+        for (i, k) in enumerate(ks)
+            apply_pair!(AL, C, 2i - 1, rotation_gate(symmetry, k, localdim(cyl, k), g); trunc)
+        end
+    end
+    #two slices at r+1: the scaling modes, then the wavelet modes
+    reorder!(AL, C, labels, vcat(scaling, wavelet); trunc)
+    ψ2 = wMPS.trunc_bonds(InfiniteMPS([AL...]), χ)
+    single_site || return ψ2, finer
+
+    H = bose_cylinder(symmetry, BoseGas(finer; gas.μ, gas.c, gas.wavelet))
+    candidates = one_slice_candidates(ψ2)
+    return candidates[argmin([real(expectation_value(φ, H)) for φ in candidates])], finer
 end
 
 """

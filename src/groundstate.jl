@@ -38,7 +38,9 @@ norm, so `tol = 1e-5` is already far below the entanglement error of the states 
 As in wMPS, VUMPS is only a coarse first stage and L-BFGS does the convergence: near its fixed
 point VUMPS can stall for hundreds of iterations, and below ~1e-9 its environments are asked for
 a residual (1e-14) under their round-off floor, so that every linear solve runs to its last
-iteration.
+iteration. `vumps_maxiter = 0` skips VUMPS: from a state that is already close, such as one
+refined in x, L-BFGS alone is faster (at Δx = ξ/8 a VUMPS iteration costs 4 s against 0.25 s
+and stalls at a Galerkin error of 2e-4).
 
 The expansion (`OptimalExpand`) takes the new states from a two-site update, so it puts them in
 the K_y sectors that lower the energy, bond by bond, and opens sectors that are absent. This
@@ -51,7 +53,7 @@ function groundstate(ψ::InfiniteMPS, H::InfiniteMPOHamiltonian; expansions::Int
                      vumps_maxiter::Integer = 100, maxiter::Integer = 500, memory::Integer = 30,
                      finish::Bool = true, verbosity::Integer = 1)
     vumps = VUMPS(; tol = vumps_tol, maxiter = vumps_maxiter, verbosity)
-    ψ, envs, = find_groundstate(ψ, H, vumps)
+    ψ, envs = vumps_maxiter == 0 ? (ψ, environments(ψ, H)) : find_groundstate(ψ, H, vumps)[1:2]
     for _ in 1:expansions
         ψ, envs = changebonds(ψ, H, OptimalExpand(; trscheme = truncrank(expand_by)), envs)
         ψ, envs, = find_groundstate(ψ, H, vumps, envs)

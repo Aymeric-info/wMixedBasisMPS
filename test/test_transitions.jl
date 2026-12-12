@@ -57,8 +57,58 @@ end
     @test E1 ≈ E0 rtol = 0.1
     ψopt, = groundstate(ψ1, H1; tol = 1e-6)
     @test expectation_value(ψopt, H1) < min(E1, E0)
-    wide = Cylinder(; Ly = 1.0, M = 1, r = 0, d0 = 4)
-    @test_throws ArgumentError refine_x(random_mps(wide, U1Irrep, ky_space(4, 2)), BoseGas(wide; μ = 2.0, c = 1.0); χ = 8)
+    #from a refined state L-BFGS needs no VUMPS stage; the two runs stop at the same gradient
+    #norm on a gapless state, 2e-5 apart in energy
+    ψwarm, = groundstate(ψ1, H1; tol = 1e-6, vumps_maxiter = 0)
+    @test expectation_value(ψwarm, H1) ≈ expectation_value(ψopt, H1) rtol = 2e-4
+    @test expectation_value(ψwarm, H1) < min(E1, E0)
+    @test_throws ArgumentError refine_x(InfiniteMPS([ψ0.AL[1], ψ0.AL[1]]), gas; χ = 8)
+end
+
+#a random state with at most one boson per mode, written on d Fock states: the three layers of
+#the circuit then put at most 4 bosons in a mode, and d = 5 makes the embedding exact
+function dilute_random_mps(cyl::Cylinder, V)
+    small = Cylinder(; cyl.Ly, cyl.M, cyl.r, d0 = 2, dk = 2)
+    ψ = random_mps(small, U1Irrep, V)
+    tensors = map(1:cellsize(cyl)) do i
+        pad = isometry(physical_spaces(cyl)[i], physical_spaces(small)[i])
+        @tensor t[-1 -2; -3] := ψ.AL[i][-1 1; -3] * pad[-2; 1]
+    end
+    return InfiniteMPS(tensors)
+end
+
+@testset "refine_x at M = $M: exact embedding through the transpositions" for M in 1:2
+    cyl = Cylinder(; Ly = 2.3, M, r = 0, d0 = 5, dk = 5)
+    gas = BoseGas(cyl; μ = 1.3, c = 2.4)
+    ψ = dilute_random_mps(cyl, M == 1 ? ky_space(3, 1) : ky_space(1, 1))
+    E0 = expectation_value(ψ, bose_cylinder(gas))
+    #a random state has slowly decaying Schmidt values: 800 states keep them all at M = 1
+    ψ2, fine = refine_x(ψ, gas; χ = M == 1 ? 800 : 400, trunc_err = 1e-12, single_site = false, work = 2000)
+    W = cellsize(cyl)
+    @test fine.r == 1 && fine.M == M && length(ψ2) == 2W
+    @test scalartype(ψ2) == Float64 && sectortype(ψ2) == U1Irrep
+    @test [physicalspace(ψ2, i) for i in 1:(2W)] == repeat(physical_spaces(fine), 2)
+    H1 = bose_cylinder(recalibrate(gas, fine))
+    @test expectation_value(ψ2, repeat(H1, 2)) / 2 ≈ E0 rtol = (M == 1 ? 1e-10 : 1e-5)
+    #every transverse mode keeps its bosons, shared between the two slices
+    occ = occupations(ψ2, fine)
+    @test occ[1:W] + occ[(W + 1):(2W)] ≈ occupations(ψ, cyl) rtol = (M == 1 ? 1e-9 : 1e-5)
+    #one slice per cell: a state of the model at r = 1 with the same sectors
+    ψ1, = refine_x(ψ, gas; χ = 24)
+    @test length(ψ1) == W && sectortype(ψ1) == U1Irrep && scalartype(ψ1) == Float64
+    @test isfinite(expectation_value(ψ1, H1))
+    @test any(c -> c != U1Irrep(0), sectors(left_virtualspace(ψ1, 1)))
+end
+
+@testset "refine_x at M = 1 without symmetry" begin
+    cyl = Cylinder(; Ly = 2.3, M = 1, r = 0, d0 = 5, dk = 5)
+    gas = BoseGas(cyl; μ = 1.3, c = 2.4)
+    sym = dilute_random_mps(cyl, ky_space(2, 1))
+    ψ = InfiniteMPS([TensorMap(convert(Array, A), ℂ^dim(space(A, 1)) ⊗ ℂ^5 ← ℂ^dim(space(A, 1))) for A in sym.AL])
+    ψ2, fine = refine_x(ψ, gas; χ = 400, trunc_err = 1e-12, single_site = false, work = 1000)
+    @test sectortype(ψ2) == Trivial
+    @test expectation_value(ψ2, repeat(bose_cylinder(Trivial, recalibrate(gas, fine)), 2)) / 2 ≈
+        expectation_value(ψ, bose_cylinder(Trivial, gas)) rtol = 1e-8
 end
 
 @testset "seed_sectors" begin
